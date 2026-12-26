@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="zh-Hant">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="description" content="PASSION 觀課案例庫" />
+    <title>PASSION 資料查詢｜觀課案例庫</title>
+    <link rel="stylesheet" href="./styles.css?v=20261103-staff-search1" />
+    <script src="https://accounts.google.com/gsi/client" async defer></script>
+    <script src="./config.js?v=20261103-staff-search1"></script>
+    <meta name="robots" content="noindex,nofollow" />
+    <meta name="referrer" content="strict-origin" />
+    <link rel="stylesheet" href="./observation.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div>
+        <div class="eyebrow">PASSION DATA</div>
+        <h1>資料查詢</h1>
+      </div>
+      <div class="auth-actions">
+        <button id="authorizeBtn" disabled class="primary">
+          使用 Google 帳號讀取資料
+        </button>
+        <button id="reloadBtn" class="secondary" disabled>重新讀取</button>
+        <button id="signoutBtn" class="ghost" hidden>解除授權</button>
+      </div>
+    </header>
+
+    <main>
+      <nav class="data-tabs" aria-label="資料查詢分類">
+        <a class="data-tab" href="./index.html">活動資料</a>
+        <a class="data-tab" href="./teaching.html">教學資料</a>
+        <span class="data-tab disabled" aria-disabled="true">問卷資料</span>
+        <a class="data-tab" href="./program.html">PASSION學程資料</a>
+        <a class="data-tab active" href="./observation.html" aria-current="page"
+          >觀課資料</a
+        >
+      </nav>
+      <section id="gate">
+        <div>
+          <div class="kicker">教學研究　／　內部使用</div>
+          <h2>觀課案例庫</h2>
+          <p>
+            從課堂難題出發，對照教師的做法與學生的回應，找出下一次可以試的教學策略。
+          </p>
+          <button id="enter" class="solid" disabled>
+            使用 Google 帳號登入
+          </button>
+          <p class="fine">僅限獲授權的團隊成員。編審稿與核准案例分開管理。</p>
+        </div>
+        <div class="subjects" aria-label="收錄範圍">
+          <div><b>國文閱讀</b><span>文本理解、推論與摘要</span></div>
+          <div><b>英文</b><span>聽說讀寫與語言運用</span></div>
+          <div><b>數學</b><span>概念理解、表徵與解題</span></div>
+        </div>
+      </section>
+      <section id="statusBox" class="status" role="status">
+        正在準備 Google 授權…
+      </section>
+      <noscript>請啟用 JavaScript 以使用資料查詢。</noscript>
+      <section id="workspace" hidden>
+        <div class="line">
+          <h2>觀課案例庫</h2>
+          <div class="actions" id="sources" aria-label="資料範圍"></div>
+        </div>
+        <div id="notice"></div>
+        <div class="find">
+          <input
+            type="search"
+            autocomplete="off"
+            aria-label="搜尋教學難題"
+            id="q"
+            placeholder="輸入教學難題、策略或案例碼，空格可組合關鍵詞"
+          />
+          <button id="clear" class="ghost">清除條件</button>
+        </div>
+        <div class="layout">
+          <aside>
+            <details id="facetBox" open>
+              <summary>篩選條件</summary>
+              <p class="fine">同欄任一符合，跨欄同時符合。</p>
+              <div id="facets"></div>
+            </details>
+          </aside>
+          <div class="results">
+            <div class="line tools">
+              <strong id="count" aria-live="polite"></strong>
+              <div class="actions">
+                <button class="ghost" id="stats">分布分析</button>
+                <button id="compare" class="solid" disabled>比較案例</button>
+              </div>
+            </div>
+            <div id="selected"></div>
+            <div id="list"></div>
+            <div id="pager" class="pager"></div>
+          </div>
+        </div>
+      </section>
+    </main>
+    <dialog id="dialog" aria-labelledby="heading">
+      <div class="line dialogtop">
+        <h2 id="heading"></h2>
+        <button id="close" class="ghost">關閉</button>
+      </div>
+      <div id="body"></div>
+    </dialog>
+    <script type="module" src="./js/observation.js"></script>
+  </body>
+</html>
