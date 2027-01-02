@@ -1,3 +1,10 @@
+import {
+  KNOWN_SCHOOL_COUNTIES,
+  matchesSearchTerms,
+  normalizeSearchText,
+  tokenizeSearchQuery,
+} from "./search-utils.js";
+
 const CATEGORY_ALIASES = Object.freeze({
   "增能": "增能研習",
   "增能研習": "增能研習",
@@ -54,6 +61,7 @@ export const FILTER_FIELDS = [
   "academic_year",
   "project",
   "category",
+  "activity_mode",
   "subject",
   "service_region",
   "service_target",
@@ -65,6 +73,7 @@ export const FILTER_LABELS = Object.freeze({
   academic_year: "學年度",
   project: "計畫項目",
   category: "活動類別",
+  activity_mode: "活動形式",
   subject: "科目／主題",
   service_region: "服務對象所在地區",
   service_target: "服務對象／學校",
@@ -108,10 +117,19 @@ export const METRICS = Object.freeze({
 
 const TOKEN_FIELDS = new Set(["subject", "service_region", "service_target", "venue_region"]);
 const SEARCH_FIELDS = [
-  "project","project_family","project_raw","category","subject","service_region","service_region_raw",
-  "service_target","service_target_raw","venue_region","venue","activity_name","notes",
+  "activity_date","project","project_family","project_raw",
+  "category","category_raw","activity_mode",
+  "subject","subject_raw",
+  "service_region","service_region_raw",
+  "service_target","service_target_raw",
+  "venue_region","venue","activity_name","notes",
   "staff_search_names",
 ];
+const SOURCE_TYPE_SEARCH_LABELS = Object.freeze({
+  legacy: "歷史 舊表",
+  current: "現行",
+  interview_import: "訪談補登 歷史訪談 匿名訪談",
+});
 
 export function cleanText(value) {
   if (value === null || value === undefined) return null;
@@ -587,31 +605,183 @@ function matchesSelected(record, field, selected) {
   return selected.some((value) => String(record[field] ?? "") === String(value));
 }
 
-function searchableText(record) {
-  return SEARCH_FIELDS.map((field) => record[field] ?? "").join(" ").toLocaleLowerCase("zh-Hant");
+function buildSchoolCountyMap(records) {
+  const map = new Map(Object.entries(KNOWN_SCHOOL_COUNTIES));
+  for (const record of records) {
+    const targets = tokens(record.service_target);
+    const regions = tokens(record.service_region);
+    if (targets.length === 1 && regions.length === 1 && !map.has(targets[0])) {
+      map.set(targets[0], regions[0]);
+    }
+  }
+  return map;
 }
 
-export function applyFilters(records, state = {}) {
-  const keywordTerms = cleanText(state.keyword)
-    ?.toLocaleLowerCase("zh-Hant")
-    .split(/\s+/)
-    .filter(Boolean) || [];
+function activitySearchAliases(record, schoolCountyMap) {
+  const extras = [];
+  if (record.academic_year !== null && record.academic_year !== undefined && record.academic_year !== "") {
+    extras.push(String(record.academic_year), `${record.academic_year}學年度`, `${record.academic_year}年`);
+  }
+  if (record.source_type && SOURCE_TYPE_SEARCH_LABELS[record.source_type]) {
+    extras.push(SOURCE_TYPE_SEARCH_LABELS[record.source_type]);
+  }
+  if (record.category === "觀議課" || record.category_raw === "觀課") extras.push("觀課 觀議課");
+  if (record.category === "增能研習" || record.category_raw === "增能") extras.push("增能 研習 增能研習");
+  if (record.category === "諮詢會") extras.push("諮詢會 諮詢會議");
+  if (record.activity_mode === "遠距") extras.push("遠距 線上");
+
+  const subjectCombined = `${record.subject ?? ""} ${record.subject_raw ?? ""}`;
+  if (subjectCombined.includes("英文") || subjectCombined.includes("英語")) extras.push("英文 英語");
+  if (subjectCombined.includes("國文") || subjectCombined.includes("國語")) extras.push("國文 國語");
+
+  const projectCombined = `${record.project ?? ""} ${record.project_family ?? ""}`;
+  if (record.project_family === "深耕偏鄉教育計畫" || projectCombined.includes("深耕偏鄉")) {
+    extras.push("USR 深耕偏鄉教育計畫");
+  }
+  if (record.project_family === "偏鄉學力增能計畫" || projectCombined.includes("學力增能")) {
+    extras.push("國教署 偏鄉學力增能計畫");
+  }
+
+  if (!record.service_region && record.service_target && schoolCountyMap) {
+    for (const target of tokens(record.service_target)) {
+      const county = schoolCountyMap.get(target);
+      if (county) extras.push(county);
+    }
+  }
+  return extras;
+}
+
+function searchableText(record, schoolCountyMap) {
+  const parts = SEARCH_FIELDS.map((field) => record[field] ?? "");
+  parts.push(...activitySearchAliases(record, schoolCountyMap));
+  return normalizeSearchText(parts.join(" "));
+}
+
+export function activityHiddenMatchHints(record, keyword = "") {
+  const terms = tokenizeSearchQuery(keyword);
+  if (!terms.length) return [];
+  const visible = normalizeSearchText([
+    record.activity_date,
+    record.academic_year !== null && record.academic_year !== undefined ? `${record.academic_year} ${record.academic_year}學年度` : "",
+    record.project,
+    record.category,
+    record.activity_mode,
+    record.subject,
+    record.service_region,
+    record.service_target,
+    record.venue,
+    record.activity_name,
+  ].join(" "));
+  const unmatched = terms.filter((term) => !visible.includes(term));
+  if (!unmatched.length) return [];
+  const hints = [];
+  const staff = normalizeSearchText(record.staff_search_names);
+  const notes = normalizeSearchText(record.notes);
+  const venueRegion = normalizeSearchText(record.venue_region);
+  if (staff && unmatched.some((term) => staff.includes(term))) hints.push("參與團隊");
+  if (notes && unmatched.some((term) => notes.includes(term))) hints.push("備註");
+  if (venueRegion && unmatched.some((term) => venueRegion.includes(term))) hints.push("舉辦地區");
+  return hints;
+}
+
+export function applyFilters(records, state = {}, options = {}) {
+  const keywordTerms = tokenizeSearchQuery(state.keyword);
   const filterMap = state.filters || {};
+  const schoolCountyMap = keywordTerms.length
+    ? (options.schoolCountyMap || buildSchoolCountyMap(records))
+    : null;
 
   return records.filter((record) => {
-    if (state.startDate && record.activity_date < state.startDate) return false;
-    if (state.endDate && record.activity_date > state.endDate) return false;
+    if (state.startDate && (!record.activity_date || record.activity_date < state.startDate)) return false;
+    if (state.endDate && (!record.activity_date || record.activity_date > state.endDate)) return false;
 
     for (const [field, selected] of Object.entries(filterMap)) {
       if (!matchesSelected(record, field, selected)) return false;
     }
 
     if (keywordTerms.length) {
-      const haystack = searchableText(record);
-      if (!keywordTerms.every((term) => haystack.includes(term))) return false;
+      const haystack = searchableText(record, schoolCountyMap);
+      if (!matchesSearchTerms(haystack, keywordTerms)) return false;
     }
     return true;
   });
+}
+
+export function computeActivityFacetCounts(records, state = {}, fields = FILTER_FIELDS) {
+  const schoolCountyMap = tokenizeSearchQuery(state.keyword).length
+    ? buildSchoolCountyMap(records)
+    : null;
+  const baseFilters = state.filters || {};
+  const result = {};
+
+  for (const field of fields) {
+    const otherFilters = {};
+    for (const [key, val] of Object.entries(baseFilters)) {
+      if (key !== field && val?.length) otherFilters[key] = val;
+    }
+    const subset = applyFilters(records, {
+      keyword: state.keyword,
+      startDate: state.startDate,
+      endDate: state.endDate,
+      filters: otherFilters,
+    }, {schoolCountyMap});
+    const counts = new Map();
+    for (const record of subset) {
+      if (TOKEN_FIELDS.has(field)) {
+        for (const value of new Set(tokens(record[field]))) {
+          counts.set(value, (counts.get(value) || 0) + 1);
+        }
+      } else if (record[field] !== null && record[field] !== undefined && record[field] !== "") {
+        const key = String(record[field]);
+        counts.set(key, (counts.get(key) || 0) + 1);
+      }
+    }
+    result[field] = counts;
+  }
+
+  return result;
+}
+
+export function diagnoseEmptyActivityFilter(records, state = {}, dateBounds = null) {
+  const activeFilters = state.filters || {};
+  const hasKeyword = Boolean(tokenizeSearchQuery(state.keyword).length);
+  const hasCustomDates = Boolean(
+    (state.startDate && (!dateBounds?.min || state.startDate > dateBounds.min)) ||
+    (state.endDate && (!dateBounds?.max || state.endDate < dateBounds.max)),
+  );
+  const activeFields = Object.entries(activeFilters).filter(([, v]) => v?.length);
+  const schoolCountyMap = hasKeyword ? buildSchoolCountyMap(records) : null;
+  const suggestions = [];
+
+  if (hasKeyword) {
+    const count = applyFilters(records, {...state, keyword: ""}, {schoolCountyMap}).length;
+    if (count > 0) suggestions.push({kind: "keyword", label: "清除關鍵字", count});
+  }
+  if (hasCustomDates) {
+    const count = applyFilters(records, {
+      ...state,
+      startDate: dateBounds?.min || null,
+      endDate: dateBounds?.max || null,
+    }, {schoolCountyMap}).length;
+    if (count > 0) suggestions.push({kind: "dates", label: "重設日期區間", count});
+  }
+  for (const [field] of activeFields) {
+    const nextFilters = {...activeFilters};
+    delete nextFilters[field];
+    const count = applyFilters(records, {...state, filters: nextFilters}, {schoolCountyMap}).length;
+    if (count > 0) {
+      suggestions.push({
+        kind: "field",
+        field,
+        label: `移除「${FILTER_LABELS[field] || field}」`,
+        count,
+      });
+    }
+  }
+  if (!suggestions.length && (hasKeyword || hasCustomDates || activeFields.length)) {
+    suggestions.push({kind: "all", label: "清除全部條件", count: records.length});
+  }
+  return suggestions;
 }
 
 /** Sort the entire filtered result set before pagination or CSV export. */

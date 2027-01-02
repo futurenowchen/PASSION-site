@@ -1,4 +1,5 @@
-import {canonicalizeProgramSheets,filterProgramDepartments,aggregateProgramDepartments,approvedOnlyTotals} from "./program-data.js";
+import {canonicalizeProgramSheets,filterProgramDepartments,aggregateProgramDepartments,approvedOnlyTotals} from "./program-data.js?v=20261104-search-ux1";
+import {bindImeSafeInput} from "./search-utils.js";
 import {GoogleSheetsError} from "./sheets.js";
 import {clearSheetsSession,restoreSheetsSession,storeSheetsSession} from "./auth-session.js";
 
@@ -133,7 +134,24 @@ function renderDistribution(){
   $("programGroupTitle").textContent=group==="school"?"依學校彙總":group==="college"?"依學院彙總":"依科系彙總";
   tableClear("programSummaryTable");
   const aggregates=aggregateProgramDepartments(state.filtered,group);
-  for(const r of aggregates)tableRow("programSummaryTable",[r.group,fmt(r.admitted)]);
+  for(const r of aggregates){
+    tableRow("programSummaryTable",[r.group,fmt(r.admitted)]);
+    if(group==="school"||group==="college"){
+      const tr=$("programSummaryTable").tBodies[0].lastElementChild;
+      const selectedNow=(group==="school"&&school===r.group)||(group==="college"&&college===r.group);
+      tr.className=selectedNow?"clickable-group is-selected":"clickable-group";
+      tr.title=selectedNow?"點擊取消此篩選條件":"點擊篩選此項目";
+      tr.addEventListener("click",()=>{
+        if(group==="school"){
+          $("programSchool").value=selectedNow?"":r.group;
+          fillCollege();
+        }else{
+          $("programCollege").value=selectedNow?"":r.group;
+        }
+        state.page=1;renderDistribution();
+      });
+    }
+  }
   if(!aggregates.length)tableRow("programSummaryTable",[]);
   const pageSize=Math.max(1,Number(config.PAGE_SIZE||50));
   const pages=Math.max(1,Math.ceil(state.filtered.length/pageSize));
@@ -189,7 +207,7 @@ function bind(){
   $("authorizeBtn").addEventListener("click",authorize);
   $("reloadBtn").addEventListener("click",loadData);
   $("signoutBtn").addEventListener("click",signOut);
-  $("programKeyword").addEventListener("input",()=>{state.page=1;renderDistribution();});
+  bindImeSafeInput($("programKeyword"),()=>{state.page=1;renderDistribution();});
   $("programSchool").addEventListener("change",()=>{fillCollege();state.page=1;renderDistribution();});
   $("programCollege").addEventListener("change",()=>{state.page=1;renderDistribution();});
   $("programGroup").addEventListener("change",renderDistribution);

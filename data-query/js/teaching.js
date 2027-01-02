@@ -1,12 +1,16 @@
 import {fetchTeachingDetailSheet, fetchTeachingSheets, GoogleSheetsError} from "./sheets.js";
 import {
+  CORE_METRICS,
   TEACHING_FILTER_FIELDS,
   TEACHING_FILTER_LABELS,
   TEACHING_GROUP_LABELS,
   aggregateTeaching,
   canonicalizeTeaching,
   canonicalizeVerifiedTeachingDetail,
+  computeTeachingFacetCounts,
+  diagnoseEmptyTeachingFilter,
   filterTeachingRecords,
+  findCoarseExcludedTeachingRecords,
   mergeVerifiedTeachingDetail,
   overlayHistoricalDiagnosticEnrichment,
   applyApprovedHistoricalSupplements,
@@ -25,7 +29,8 @@ import {
   teachingDimensionValues,
   teachingMetricTotals,
   teachingPeriodLabel,
-} from "./teaching-data.js";
+} from "./teaching-data.js?v=20261104-search-ux1";
+import {bindImeSafeInput, normalizeSearchText} from "./search-utils.js";
 import {evaluateTeachingAcceptance} from "./teaching-acceptance.js";
 import {clearSheetsSession, restoreSheetsSession, storeSheetsSession} from "./auth-session.js";
 
@@ -372,6 +377,21 @@ function setDateBounds() {
   $("teachingEndDate").value = "";
 }
 
+function formatTeachingOptionLabel(field, value) {
+  if (field === "academic_year") return String(value) + "學年度";
+  if (field === "metric_type") return CORE_METRICS[value] || String(value);
+  return String(value);
+}
+
+function applyTeachingOptionSearch(list, query) {
+  const needle = normalizeSearchText(query);
+  for (const row of list.querySelectorAll(".check-row")) {
+    const label = row.dataset.searchLabel || "";
+    const checked = row.querySelector("input")?.checked;
+    row.hidden = Boolean(needle) && !checked && !label.includes(needle);
+  }
+}
+
 function buildFilterControls() {
   const root = $("teachingFilters");
   root.replaceChildren();
@@ -386,40 +406,118 @@ function buildFilterControls() {
     list.className = "check-list";
     list.dataset.field = field;
 
+    let searchInput = null;
+    if (values.length > 6) {
+      searchInput = document.createElement("input");
+      searchInput.type = "search";
+      searchInput.className = "filter-search";
+      searchInput.placeholder = `篩選${TEACHING_FILTER_LABELS[field]}…`;
+      searchInput.setAttribute("aria-label", `篩選${TEACHING_FILTER_LABELS[field]}選項`);
+      bindImeSafeInput(searchInput, () => applyTeachingOptionSearch(list, searchInput.value));
+    }
+
     if (!values.length) {
       const empty = document.createElement("p");
       empty.className = "filter-placeholder";
       empty.textContent = "目前資料未提供";
       list.append(empty);
     } else {
-      for (const value of values) {
+      values.forEach((value, index) => {
         const label = document.createElement("label");
         label.className = "check-row";
+        const displayText = formatTeachingOptionLabel(field, value);
+        label.dataset.searchLabel = normalizeSearchText(`${value} ${displayText}`);
+        label.dataset.origIndex = String(index);
         const input = document.createElement("input");
         input.type = "checkbox";
         input.value = String(value);
         input.addEventListener("change", () => {
           state.page = 1;
-          updateFilterSummary(details, summary, field);
           renderAll();
         });
         const text = document.createElement("span");
-        text.textContent = field === "academic_year" ? String(value) + "學年度" : String(value);
-        label.append(input, text);
+        text.className = "check-label";
+        text.textContent = displayText;
+        const badge = document.createElement("span");
+        badge.className = "facet-count";
+        label.append(input, text, badge);
         list.append(label);
-      }
+      });
     }
 
-    details.append(summary, list);
+    details.append(summary);
+    if (searchInput) details.append(searchInput);
+    details.append(list);
     root.append(details);
   }
 }
 
-function updateFilterSummary(details, summary, field) {
-  const count = details.querySelectorAll("input:checked").length;
-  summary.textContent = count
-    ? TEACHING_FILTER_LABELS[field] + "（" + count + "）"
-    : TEACHING_FILTER_LABELS[field];
+function updateTeachingFacets(filterState) {
+  const facetCounts = computeTeachingFacetCounts(state.records, filterState);
+  for (const list of document.querySelectorAll("#teachingFilters .check-list")) {
+    const field = list.dataset.field;
+    const counts = facetCounts[field] || new Map();
+    const details = list.closest(".filter-panel");
+    const summary = details?.querySelector("summary");
+    const searchInput = details?.querySelector(".filter-search");
+    const rows = [...list.querySelectorAll(".check-row")];
+
+    let selectedCount = 0;
+    let availableCount = 0;
+    for (const row of rows) {
+      const input = row.querySelector("input");
+      const badge = row.querySelector(".facet-count");
+      const count = counts.get(input.value) || 0;
+      if (input.checked) selectedCount += 1;
+      if (count > 0) availableCount += 1;
+      if (badge) badge.textContent = count.toLocaleString();
+      row.classList.toggle("zero-count", count === 0 && !input.checked);
+      row.dataset.facetCount = String(count);
+    }
+
+    rows.sort((a, b) => {
+      const aChecked = a.querySelector("input").checked ? 1 : 0;
+      const bChecked = b.querySelector("input").checked ? 1 : 0;
+      if (aChecked !== bChecked) return bChecked - aChecked;
+      const aAvail = Number(a.dataset.facetCount) > 0 ? 1 : 0;
+      const bAvail = Number(b.dataset.facetCount) > 0 ? 1 : 0;
+      if (aAvail !== bAvail) return bAvail - aAvail;
+      return Number(a.dataset.origIndex) - Number(b.dataset.origIndex);
+    });
+    for (const row of rows) list.append(row);
+
+    if (searchInput?.value) applyTeachingOptionSearch(list, searchInput.value);
+
+    if (summary) {
+      const label = TEACHING_FILTER_LABELS[field];
+      if (selectedCount > 0) {
+        summary.textContent = `${label}（已選 ${selectedCount}）`;
+      } else if (rows.length && availableCount < rows.length) {
+        summary.textContent = `${label}（${availableCount}/${rows.length}）`;
+      } else {
+        summary.textContent = label;
+      }
+    }
+  }
+}
+
+function toggleTeachingFilterOption(field, value) {
+  const list = document.querySelector(`#teachingFilters .check-list[data-field="${field}"]`);
+  if (!list) return false;
+  const target = [...list.querySelectorAll("input")].find(input => input.value === String(value));
+  if (!target) return false;
+  target.checked = !target.checked;
+  state.page = 1;
+  renderAll();
+  return true;
+}
+
+function clearSingleTeachingField(field) {
+  const list = document.querySelector(`#teachingFilters .check-list[data-field="${field}"]`);
+  if (!list) return;
+  for (const input of list.querySelectorAll("input:checked")) input.checked = false;
+  state.page = 1;
+  renderAll();
 }
 
 function selectedFilters() {
@@ -447,9 +545,11 @@ function clearTeachingFilters() {
 
   for (const list of document.querySelectorAll("#teachingFilters .check-list")) {
     for (const input of list.querySelectorAll("input:checked")) input.checked = false;
-    const details = list.closest(".filter-panel");
-    const summary = details?.querySelector("summary");
-    if (details && summary) updateFilterSummary(details, summary, list.dataset.field);
+    const searchInput = list.closest(".filter-panel")?.querySelector(".filter-search");
+    if (searchInput) {
+      searchInput.value = "";
+      applyTeachingOptionSearch(list, "");
+    }
   }
 
   state.page = 1;
@@ -474,8 +574,17 @@ function renderMetrics() {
   $("metricRootPeople").textContent = totals.root_person_time.toLocaleString();
 }
 
-function renderAggregation() {
+const GROUP_TO_TEACHING_FIELD = Object.freeze({
+  school: "school_name",
+  project: "project_name",
+  subject: "subject",
+  region: "county_city",
+});
+
+function renderAggregation(filterState = currentFilterState()) {
   const groupBy = $("teachingGroupSelect").value;
+  const filterField = GROUP_TO_TEACHING_FIELD[groupBy] || null;
+  const activeSet = new Set((filterField ? filterState.filters?.[filterField] || [] : []).map(String));
   const rows = aggregateTeaching(state.filtered, groupBy);
   const table = $("teachingSummaryTable");
   clearTable(table);
@@ -489,6 +598,11 @@ function renderAggregation() {
   } else {
     for (const item of rows) {
       const row = tbody.insertRow();
+      if (filterField && item.group !== "（未填）") {
+        row.className = activeSet.has(String(item.group)) ? "clickable-group is-selected" : "clickable-group";
+        row.title = activeSet.has(String(item.group)) ? "點擊取消此篩選條件" : "點擊套用此篩選條件";
+        row.addEventListener("click", () => toggleTeachingFilterOption(filterField, item.group));
+      }
       appendCell(row, item.group);
       appendCell(row, item.diagnostic_person_time.toLocaleString(), "num");
       appendCell(row, item.root_class.toLocaleString(), "num");
@@ -554,24 +668,62 @@ function renderDetails() {
   $("teachingNextPage").disabled = state.page >= totalPages;
 }
 
-function renderActiveFilters() {
-  const items = [];
-  const current = currentFilterState();
-  if (current.keyword?.trim()) items.push("關鍵字：" + current.keyword.trim());
+function createFilterChip(text, onRemove) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "filter-chip";
+  const label = document.createElement("span");
+  label.textContent = text;
+  const close = document.createElement("span");
+  close.className = "chip-x";
+  close.setAttribute("aria-hidden", "true");
+  close.textContent = "×";
+  button.setAttribute("aria-label", `移除條件：${text}`);
+  button.append(label, close);
+  button.addEventListener("click", onRemove);
+  return button;
+}
 
-  if (
-    current.startDate && current.endDate &&
-    (current.startDate !== state.dateBounds.min || current.endDate !== state.dateBounds.max)
-  ) {
-    items.push("日期：" + current.startDate + "～" + current.endDate);
+function renderActiveFilters(current = currentFilterState()) {
+  const root = $("teachingActiveFilters");
+  root.replaceChildren();
+  const chips = [];
+
+  if (current.keyword?.trim()) {
+    chips.push(createFilterChip(`關鍵字：${current.keyword.trim()}`, () => {
+      $("teachingKeyword").value = "";
+      state.page = 1;
+      renderAll();
+    }));
+  }
+
+  if (current.startDate || current.endDate) {
+    const label = `日期：${current.startDate || "不限"}～${current.endDate || "不限"}`;
+    chips.push(createFilterChip(label, () => {
+      $("teachingStartDate").value = "";
+      $("teachingEndDate").value = "";
+      state.page = 1;
+      renderAll();
+    }));
   }
 
   for (const [field, values] of Object.entries(current.filters)) {
-    items.push(TEACHING_FILTER_LABELS[field] + "：" + values.join("、"));
+    for (const value of values) {
+      const display = formatTeachingOptionLabel(field, value);
+      chips.push(createFilterChip(`${TEACHING_FILTER_LABELS[field]}：${display}`, () => {
+        toggleTeachingFilterOption(field, value);
+      }));
+    }
   }
 
-  $("teachingActiveFilters").textContent =
-    items.length ? "目前條件｜" + items.join(" ｜ ") : "目前顯示全部資料";
+  if (!chips.length) {
+    root.textContent = "目前顯示全部資料（點擊統計表列可直接篩選）";
+  } else {
+    const prefix = document.createElement("span");
+    prefix.className = "chip-prefix";
+    prefix.textContent = "目前條件：";
+    root.append(prefix, ...chips);
+  }
 
   const warning = $("teachingDateWarning");
   if (state.partialRecords.length) {
@@ -586,16 +738,80 @@ function renderActiveFilters() {
     warning.hidden = true;
     warning.textContent = "";
   }
+
+  const coarseBox = $("teachingCoarseWarning");
+  const coarseExcluded = findCoarseExcludedTeachingRecords(state.records, current);
+  if (coarseExcluded.length) {
+    const totals = teachingMetricTotals(coarseExcluded);
+    const parts = [];
+    if (totals.diagnostic_person_time) parts.push(`診斷人次 ${totals.diagnostic_person_time.toLocaleString()}`);
+    if (totals.root_class) parts.push(`扎根班 ${totals.root_class.toLocaleString()}`);
+    if (totals.root_person_time) parts.push(`扎根人次 ${totals.root_person_time.toLocaleString()}`);
+    coarseBox.textContent =
+      `另有 ${coarseExcluded.length.toLocaleString()} 筆粗粒度期別總覽未細分學校／地區／年級` +
+      (parts.length ? `（${parts.join("、")}）` : "") +
+      "，套用上述細分條件時不會列入統計。";
+    coarseBox.hidden = false;
+  } else {
+    coarseBox.hidden = true;
+    coarseBox.textContent = "";
+  }
+}
+
+function renderEmptyHint(current) {
+  const box = $("teachingEmptyHint");
+  box.replaceChildren();
+  if (state.filtered.length > 0 || !state.records.length) {
+    box.hidden = true;
+    return;
+  }
+  const suggestions = diagnoseEmptyTeachingFilter(state.records, current);
+  const title = document.createElement("strong");
+  title.textContent = "查無符合組合的教學資料";
+  const desc = document.createElement("span");
+  desc.textContent = "可點選以下建議快速放寬單一條件：";
+  const actions = document.createElement("div");
+  actions.className = "empty-hint-actions";
+
+  for (const item of suggestions) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "hint-action";
+    btn.textContent = `${item.label}（可得 ${item.count.toLocaleString()} 筆）`;
+    btn.addEventListener("click", () => {
+      if (item.kind === "keyword") {
+        $("teachingKeyword").value = "";
+        state.page = 1;
+        renderAll();
+      } else if (item.kind === "dates") {
+        $("teachingStartDate").value = "";
+        $("teachingEndDate").value = "";
+        state.page = 1;
+        renderAll();
+      } else if (item.kind === "field") {
+        clearSingleTeachingField(item.field);
+      } else {
+        clearTeachingFilters();
+      }
+    });
+    actions.append(btn);
+  }
+
+  box.append(title, desc, actions);
+  box.hidden = false;
 }
 
 function renderAll() {
-  const result = filterTeachingRecords(state.records, currentFilterState());
+  const current = currentFilterState();
+  const result = filterTeachingRecords(state.records, current);
   state.filtered = result.records;
   state.partialRecords = result.partialRecords;
+  updateTeachingFacets(current);
   renderMetrics();
-  renderAggregation();
+  renderAggregation(current);
   renderDetails();
-  renderActiveFilters();
+  renderActiveFilters(current);
+  renderEmptyHint(current);
 }
 
 function escapeCsv(value) {
@@ -644,7 +860,7 @@ function bindUi() {
   $("reloadBtn").addEventListener("click", loadData);
   $("signoutBtn").addEventListener("click", signOut);
   $("clearTeachingFiltersBtn").addEventListener("click", clearTeachingFilters);
-  $("teachingKeyword").addEventListener("input", () => {
+  bindImeSafeInput($("teachingKeyword"), () => {
     state.page = 1;
     renderAll();
   });

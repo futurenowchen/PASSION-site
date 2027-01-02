@@ -3,13 +3,17 @@ import {
   FILTER_LABELS,
   GROUP_LABELS,
   METRICS,
+  activityHiddenMatchHints,
   aggregate,
   applyFilters,
   canonicalizeSources,
+  computeActivityFacetCounts,
+  diagnoseEmptyActivityFilter,
   dimensionValues,
   metricTotal,
   sortActivityRecords,
-} from "./data.js?v=20261103-staff-search1";
+} from "./data.js?v=20261104-search-ux1";
+import {bindImeSafeInput, normalizeSearchText} from "./search-utils.js";
 import {fetchPassionSheets, GoogleSheetsError} from "./sheets.js";
 import {clearSheetsSession, restoreSheetsSession, storeSheetsSession} from "./auth-session.js";
 
@@ -20,6 +24,7 @@ const state = {
   records: [],
   filtered: [],
   page: 1,
+  dateBounds: {min: null, max: null},
 };
 
 const $ = (id) => document.getElementById(id);
@@ -141,13 +146,26 @@ function signOut() {
 
 function setDateBounds() {
   const dates = state.records.map(r => r.activity_date).filter(Boolean).sort();
-  if (!dates.length) return;
-  $("startDate").min = dates[0];
-  $("startDate").max = dates.at(-1);
-  $("endDate").min = dates[0];
-  $("endDate").max = dates.at(-1);
-  $("startDate").value = dates[0];
-  $("endDate").value = dates.at(-1);
+  if (!dates.length) {
+    state.dateBounds = {min: null, max: null};
+    return;
+  }
+  state.dateBounds = {min: dates[0], max: dates.at(-1)};
+  $("startDate").min = state.dateBounds.min;
+  $("startDate").max = state.dateBounds.max;
+  $("endDate").min = state.dateBounds.min;
+  $("endDate").max = state.dateBounds.max;
+  $("startDate").value = state.dateBounds.min;
+  $("endDate").value = state.dateBounds.max;
+}
+
+function applyPanelOptionSearch(list, query) {
+  const needle = normalizeSearchText(query);
+  for (const row of list.querySelectorAll(".check-row")) {
+    const label = row.dataset.searchLabel || "";
+    const checked = row.querySelector("input")?.checked;
+    row.hidden = Boolean(needle) && !checked && !label.includes(needle);
+  }
 }
 
 function buildFilterControls() {
@@ -163,24 +181,41 @@ function buildFilterControls() {
     list.className = "check-list";
     list.dataset.field = field;
 
-    for (const value of values) {
+    let searchInput = null;
+    if (values.length > 6) {
+      searchInput = document.createElement("input");
+      searchInput.type = "search";
+      searchInput.className = "filter-search";
+      searchInput.placeholder = `篩選${FILTER_LABELS[field]}…`;
+      searchInput.setAttribute("aria-label", `篩選${FILTER_LABELS[field]}選項`);
+      bindImeSafeInput(searchInput, () => applyPanelOptionSearch(list, searchInput.value));
+    }
+
+    values.forEach((value, index) => {
       const label = document.createElement("label");
       label.className = "check-row";
+      const displayText = field === "academic_year" ? `${value}學年度` : String(value);
+      label.dataset.searchLabel = normalizeSearchText(`${value} ${displayText}`);
+      label.dataset.origIndex = String(index);
       const input = document.createElement("input");
       input.type = "checkbox";
       input.value = String(value);
       input.addEventListener("change", () => {
         state.page = 1;
-        updateFilterSummary(details, summary, field);
         renderAll();
       });
       const text = document.createElement("span");
-      text.textContent = field === "academic_year" ? `${value}學年度` : value;
-      label.append(input, text);
+      text.className = "check-label";
+      text.textContent = displayText;
+      const badge = document.createElement("span");
+      badge.className = "facet-count";
+      label.append(input, text, badge);
       list.append(label);
-    }
+    });
 
-    details.append(summary, list);
+    details.append(summary);
+    if (searchInput) details.append(searchInput);
+    details.append(list);
     root.append(details);
   }
 }
@@ -194,25 +229,103 @@ function selectedFilters() {
   return result;
 }
 
-function updateFilterSummary(details, summary, field) {
-  const count = details.querySelectorAll("input:checked").length;
-  summary.textContent = count ? `${FILTER_LABELS[field]}（${count}）` : FILTER_LABELS[field];
+function updateFacetControls(filterState) {
+  const facetCounts = computeActivityFacetCounts(state.records, filterState);
+  for (const list of document.querySelectorAll("#filters .check-list")) {
+    const field = list.dataset.field;
+    const counts = facetCounts[field] || new Map();
+    const details = list.closest(".filter-panel");
+    const summary = details?.querySelector("summary");
+    const searchInput = details?.querySelector(".filter-search");
+    const rows = [...list.querySelectorAll(".check-row")];
+
+    let selectedCount = 0;
+    let availableCount = 0;
+    for (const row of rows) {
+      const input = row.querySelector("input");
+      const badge = row.querySelector(".facet-count");
+      const count = counts.get(input.value) || 0;
+      if (input.checked) selectedCount += 1;
+      if (count > 0) availableCount += 1;
+      if (badge) badge.textContent = count.toLocaleString();
+      row.classList.toggle("zero-count", count === 0 && !input.checked);
+      row.dataset.facetCount = String(count);
+    }
+
+    rows.sort((a, b) => {
+      const aChecked = a.querySelector("input").checked ? 1 : 0;
+      const bChecked = b.querySelector("input").checked ? 1 : 0;
+      if (aChecked !== bChecked) return bChecked - aChecked;
+      const aAvail = Number(a.dataset.facetCount) > 0 ? 1 : 0;
+      const bAvail = Number(b.dataset.facetCount) > 0 ? 1 : 0;
+      if (aAvail !== bAvail) return bAvail - aAvail;
+      return Number(a.dataset.origIndex) - Number(b.dataset.origIndex);
+    });
+    for (const row of rows) list.append(row);
+
+    if (searchInput?.value) applyPanelOptionSearch(list, searchInput.value);
+
+    if (summary) {
+      const label = FILTER_LABELS[field];
+      if (selectedCount > 0) {
+        summary.textContent = `${label}（已選 ${selectedCount}）`;
+      } else if (availableCount < rows.length) {
+        summary.textContent = `${label}（${availableCount}/${rows.length}）`;
+      } else {
+        summary.textContent = label;
+      }
+    }
+  }
+}
+
+function toggleFilterOption(field, value) {
+  const list = document.querySelector(`#filters .check-list[data-field="${field}"]`);
+  if (!list) return false;
+  const target = [...list.querySelectorAll("input")].find(input => input.value === String(value));
+  if (!target) return false;
+  target.checked = !target.checked;
+  state.page = 1;
+  renderAll();
+  return true;
+}
+
+function clearSingleField(field) {
+  const list = document.querySelector(`#filters .check-list[data-field="${field}"]`);
+  if (!list) return;
+  for (const input of list.querySelectorAll("input:checked")) input.checked = false;
+  state.page = 1;
+  renderAll();
+}
+
+function resetDates() {
+  if (state.dateBounds.min && state.dateBounds.max) {
+    $("startDate").value = state.dateBounds.min;
+    $("endDate").value = state.dateBounds.max;
+  } else {
+    $("startDate").value = "";
+    $("endDate").value = "";
+  }
+  state.page = 1;
+  renderAll();
 }
 
 function clearFilters() {
   $("keyword").value = "";
-
-  const dates = state.records.map(r => r.activity_date).filter(Boolean).sort();
-  if (dates.length) {
-    $("startDate").value = dates[0];
-    $("endDate").value = dates.at(-1);
+  if (state.dateBounds.min && state.dateBounds.max) {
+    $("startDate").value = state.dateBounds.min;
+    $("endDate").value = state.dateBounds.max;
+  } else {
+    $("startDate").value = "";
+    $("endDate").value = "";
   }
 
-  for (const panel of document.querySelectorAll(".check-list")) {
+  for (const panel of document.querySelectorAll("#filters .check-list")) {
     for (const input of panel.querySelectorAll("input:checked")) input.checked = false;
-    const details = panel.closest(".filter-panel");
-    const summary = details?.querySelector("summary");
-    if (details && summary) updateFilterSummary(details, summary, panel.dataset.field);
+    const searchInput = panel.closest(".filter-panel")?.querySelector(".filter-search");
+    if (searchInput) {
+      searchInput.value = "";
+      applyPanelOptionSearch(panel, "");
+    }
   }
 
   state.page = 1;
@@ -229,10 +342,12 @@ function currentFilterState() {
 }
 
 function renderAll() {
+  const filterState = currentFilterState();
   state.filtered = sortActivityRecords(
-    applyFilters(state.records, currentFilterState()),
+    applyFilters(state.records, filterState),
     $("detailSort").value,
   );
+  updateFacetControls(filterState);
   const importedInterviews = state.filtered.filter(record => record.source_type === "interview_import");
   $("interviewImportNote").hidden = !importedInterviews.length;
   $("interviewImportNote").textContent = importedInterviews.length
@@ -241,9 +356,10 @@ function renderAll() {
       " 受訪人次；未包含訪談團隊成員。原始學程／活動計畫全名及實際活動形式另待確認。"
     : "";
   renderMetrics();
-  renderAggregation();
-  renderDetails();
-  renderActiveFilters();
+  renderAggregation(filterState);
+  renderDetails(filterState);
+  renderActiveFilters(filterState);
+  renderEmptyHint(filterState);
 }
 
 function renderMetrics() {
@@ -263,38 +379,75 @@ function appendCell(row, value) {
   return cell;
 }
 
-function renderAggregation() {
+function canDrilldown(field, group) {
+  if (!FILTER_FIELDS.includes(field) || group === "（未填）") return false;
+  const list = document.querySelector(`#filters .check-list[data-field="${field}"]`);
+  if (!list) return false;
+  return [...list.querySelectorAll("input")].some(input => input.value === String(group));
+}
+
+function renderAggregation(filterState = currentFilterState()) {
   const metric = $("metricSelect").value;
   const groupBy = $("groupSelect").value;
   const rows = aggregate(state.filtered, metric, groupBy);
   const table = $("summaryTable");
   clearTable(table);
   const tbody = table.tBodies[0];
+  const activeSet = new Set((filterState.filters?.[groupBy] || []).map(String));
 
-  for (const item of rows) {
+  if (!rows.length) {
     const row = tbody.insertRow();
-    const label = groupBy === "academic_year" && item.group !== "（未填）"
-      ? `${item.group}學年度`
-      : item.group;
-    appendCell(row, label);
-    appendCell(row, item.value.toLocaleString()).className = "num";
-    appendCell(row, item.matchedRows.toLocaleString()).className = "num";
+    const cell = appendCell(row, "目前條件沒有資料");
+    cell.colSpan = 3;
+    cell.className = "empty-cell";
+  } else {
+    for (const item of rows) {
+      const row = tbody.insertRow();
+      const label = groupBy === "academic_year" && item.group !== "（未填）"
+        ? `${item.group}學年度`
+        : item.group;
+      const drillable = canDrilldown(groupBy, item.group);
+      if (drillable) {
+        row.className = activeSet.has(String(item.group)) ? "clickable-group is-selected" : "clickable-group";
+        row.title = activeSet.has(String(item.group)) ? "點擊取消此篩選條件" : "點擊套用此篩選條件";
+        row.addEventListener("click", () => toggleFilterOption(groupBy, item.group));
+      }
+      appendCell(row, label);
+      appendCell(row, item.value.toLocaleString()).className = "num";
+      appendCell(row, item.matchedRows.toLocaleString()).className = "num";
+    }
   }
 
   $("summaryTitle").textContent = `${metric}｜依${GROUP_LABELS[groupBy]}`;
-  renderBars(rows.slice(0, 12));
+  renderBars(rows.slice(0, 12), groupBy, activeSet);
 }
 
-function renderBars(rows) {
+function renderBars(rows, groupBy, activeSet = new Set()) {
   const root = $("barChart");
   root.replaceChildren();
+  if (!rows.length) {
+    const empty = document.createElement("p");
+    empty.className = "muted";
+    empty.textContent = "目前條件沒有可供比較的資料。";
+    root.append(empty);
+    return;
+  }
   const max = Math.max(...rows.map(row => row.value), 1);
   for (const item of rows) {
     const wrapper = document.createElement("div");
     wrapper.className = "bar-row";
+    const drillable = canDrilldown(groupBy, item.group);
+    if (drillable) {
+      wrapper.classList.add("clickable-group");
+      if (activeSet.has(String(item.group))) wrapper.classList.add("is-selected");
+      wrapper.title = activeSet.has(String(item.group)) ? "點擊取消此篩選條件" : "點擊套用此篩選條件";
+      wrapper.addEventListener("click", () => toggleFilterOption(groupBy, item.group));
+    }
     const label = document.createElement("div");
     label.className = "bar-label";
-    label.textContent = item.group;
+    label.textContent = groupBy === "academic_year" && item.group !== "（未填）"
+      ? `${item.group}學年度`
+      : item.group;
     const track = document.createElement("div");
     track.className = "bar-track";
     const bar = document.createElement("div");
@@ -313,15 +466,17 @@ const DETAIL_COLUMNS = [
   ["academic_year","學年度"],
   ["project","計畫項目"],
   ["category","活動類別"],
+  ["activity_mode","活動形式"],
   ["subject","科目／主題"],
   ["service_region","服務地區"],
   ["service_target","服務對象／學校"],
+  ["venue","舉辦地點"],
   ["activity_name","活動名稱"],
   ["teacher_participant_count","教師人次"],
   ["total_participant_count","總參與人次"],
 ];
 
-function renderDetails() {
+function renderDetails(filterState = currentFilterState()) {
   const pageSize = Number(config.PAGE_SIZE || 50);
   const totalPages = Math.max(1, Math.ceil(state.filtered.length / pageSize));
   state.page = Math.min(state.page, totalPages);
@@ -332,13 +487,30 @@ function renderDetails() {
   clearTable(table);
   const tbody = table.tBodies[0];
 
-  for (const record of pageRows) {
+  if (!pageRows.length) {
     const row = tbody.insertRow();
-    for (const [field] of DETAIL_COLUMNS) {
-      let value = record[field] ?? "";
-      if (field === "academic_year" && value !== "") value = String(value);
-      if (field.endsWith("_count")) value = Number(value || 0).toLocaleString();
-      appendCell(row, value);
+    const cell = appendCell(row, "目前條件沒有符合的活動資料，可參考上方條件排查建議調整。");
+    cell.colSpan = DETAIL_COLUMNS.length;
+    cell.className = "empty-cell";
+  } else {
+    for (const record of pageRows) {
+      const row = tbody.insertRow();
+      for (const [field] of DETAIL_COLUMNS) {
+        let value = record[field] ?? "";
+        if (field === "academic_year" && value !== "") value = String(value);
+        if (field.endsWith("_count")) value = Number(value || 0).toLocaleString();
+        const cell = appendCell(row, value);
+        if (field.endsWith("_count")) cell.className = "num";
+        if (field === "activity_name" && filterState.keyword?.trim()) {
+          const hints = activityHiddenMatchHints(record, filterState.keyword);
+          if (hints.length) {
+            const badge = document.createElement("span");
+            badge.className = "match-hint";
+            badge.textContent = `命中：${hints.join("、")}`;
+            cell.append(document.createTextNode(" "), badge);
+          }
+        }
+      }
     }
   }
 
@@ -348,14 +520,101 @@ function renderDetails() {
   $("nextPage").disabled = state.page >= totalPages;
 }
 
-function renderActiveFilters() {
-  const items = [];
-  const stateNow = currentFilterState();
-  if (stateNow.keyword?.trim()) items.push(`關鍵字：${stateNow.keyword.trim()}`);
-  for (const [field, values] of Object.entries(stateNow.filters)) {
-    items.push(`${FILTER_LABELS[field]}：${values.join("、")}`);
+function createFilterChip(text, onRemove) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "filter-chip";
+  const label = document.createElement("span");
+  label.textContent = text;
+  const close = document.createElement("span");
+  close.className = "chip-x";
+  close.setAttribute("aria-hidden", "true");
+  close.textContent = "×";
+  button.setAttribute("aria-label", `移除條件：${text}`);
+  button.append(label, close);
+  button.addEventListener("click", onRemove);
+  return button;
+}
+
+function renderActiveFilters(stateNow = currentFilterState()) {
+  const root = $("activeFilters");
+  root.replaceChildren();
+  const chips = [];
+
+  if (stateNow.keyword?.trim()) {
+    chips.push(createFilterChip(`關鍵字：${stateNow.keyword.trim()}`, () => {
+      $("keyword").value = "";
+      state.page = 1;
+      renderAll();
+    }));
   }
-  $("activeFilters").textContent = items.length ? "目前條件｜" + items.join(" ｜ ") : "目前顯示全部資料";
+
+  const hasCustomDates =
+    (stateNow.startDate && (!state.dateBounds.min || stateNow.startDate !== state.dateBounds.min)) ||
+    (stateNow.endDate && (!state.dateBounds.max || stateNow.endDate !== state.dateBounds.max));
+  if (hasCustomDates) {
+    const label = `日期：${stateNow.startDate || "最早"}～${stateNow.endDate || "最新"}`;
+    chips.push(createFilterChip(label, resetDates));
+  }
+
+  for (const [field, values] of Object.entries(stateNow.filters)) {
+    for (const value of values) {
+      const display = field === "academic_year" ? `${value}學年度` : value;
+      chips.push(createFilterChip(`${FILTER_LABELS[field]}：${display}`, () => {
+        toggleFilterOption(field, value);
+      }));
+    }
+  }
+
+  if (!chips.length) {
+    root.textContent = "目前顯示全部資料（點擊統計表列可直接篩選）";
+    return;
+  }
+
+  const prefix = document.createElement("span");
+  prefix.className = "chip-prefix";
+  prefix.textContent = "目前條件：";
+  root.append(prefix, ...chips);
+}
+
+function renderEmptyHint(filterState) {
+  const box = $("emptyStateHint");
+  box.replaceChildren();
+  if (state.filtered.length > 0 || !state.records.length) {
+    box.hidden = true;
+    return;
+  }
+  const suggestions = diagnoseEmptyActivityFilter(state.records, filterState, state.dateBounds);
+  const title = document.createElement("strong");
+  title.textContent = "查無符合組合的活動資料";
+  const desc = document.createElement("span");
+  desc.textContent = "可點選以下建議快速放寬單一條件：";
+  const actions = document.createElement("div");
+  actions.className = "empty-hint-actions";
+
+  for (const item of suggestions) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "hint-action";
+    btn.textContent = `${item.label}（可得 ${item.count.toLocaleString()} 筆）`;
+    btn.addEventListener("click", () => {
+      if (item.kind === "keyword") {
+        $("keyword").value = "";
+        state.page = 1;
+        renderAll();
+      } else if (item.kind === "dates") {
+        resetDates();
+      } else if (item.kind === "field") {
+        clearSingleField(item.field);
+      } else {
+        clearFilters();
+      }
+    });
+    actions.append(btn);
+  }
+
+  box.append(title, desc, actions);
+  box.hidden = false;
 }
 
 function escapeCsv(value) {
@@ -381,7 +640,7 @@ function bindUi() {
   $("authorizeBtn").addEventListener("click", authorize);
   $("signoutBtn").addEventListener("click", signOut);
   $("reloadBtn").addEventListener("click", loadData);
-  $("keyword").addEventListener("input", () => {
+  bindImeSafeInput($("keyword"), () => {
     state.page = 1;
     renderAll();
   });
@@ -397,11 +656,11 @@ function bindUi() {
   $("groupSelect").addEventListener("change", renderAll);
   $("prevPage").addEventListener("click", () => {
     state.page -= 1;
-    renderDetails();
+    renderDetails(currentFilterState());
   });
   $("nextPage").addEventListener("click", () => {
     state.page += 1;
-    renderDetails();
+    renderDetails(currentFilterState());
   });
   $("detailSort").addEventListener("change", () => {
     state.page = 1;

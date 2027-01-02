@@ -1,7 +1,15 @@
+import {
+  expandGradeAliases,
+  matchesSearchTerms,
+  normalizeSearchText,
+  tokenizeSearchQuery,
+} from "./search-utils.js";
+
 export const TEACHING_FILTER_FIELDS = [
   "academic_year",
   "semester",
   "project_name",
+  "metric_type",
   "county_city",
   "school_name",
   "school_level",
@@ -14,6 +22,7 @@ export const TEACHING_FILTER_LABELS = Object.freeze({
   academic_year: "學年度",
   semester: "學期",
   project_name: "計畫項目",
+  metric_type: "指標項目",
   county_city: "地區",
   school_name: "學校",
   school_level: "學制",
@@ -73,6 +82,8 @@ function schoolDimension(values = []) {
       county_city: cleanText(pick(row, headers, "county_city")),
       school_level: cleanText(pick(row, headers, "school_level")),
       canonical_name: cleanText(pick(row, headers, "canonical_name")),
+      short_name: cleanText(pick(row, headers, "short_name")),
+      aliases: cleanText(pick(row, headers, "aliases")),
     });
   }
   return map;
@@ -113,6 +124,7 @@ export function canonicalizeTeaching({facts = [], schools = []} = {}) {
       project_name: cleanText(pick(row, headers, "project_name")),
       school_id: schoolId,
       school_name: cleanText(pick(row, headers, "school_name")) || school.canonical_name || null,
+      school_aliases: [school.short_name, school.aliases].filter(Boolean).join(" ") || null,
       county_city: cleanText(pick(row, headers, "county_city")) || school.county_city || null,
       school_level: cleanText(pick(row, headers, "school_level")) || school.school_level || null,
       subject: cleanText(pick(row, headers, "subject")),
@@ -332,18 +344,48 @@ export function teachingDimensionValues(records, field) {
   return result.sort((a, b) => String(a).localeCompare(String(b), "zh-Hant"));
 }
 
+const METRIC_SEARCH_ALIASES = Object.freeze({
+  diagnostic_person_time: "診斷人次 診斷 施測",
+  root_class: "扎根班 扎根",
+  root_person_time: "扎根人次 扎根",
+});
+
 function searchableText(record) {
-  return [
+  const parts = [
     record.project_name,
     record.county_city,
     record.school_name,
+    record.school_aliases,
     record.school_level,
     record.subject,
     record.diagnostic_item,
     record.grade,
+    record.date_start,
+    record.date_end,
+    teachingPeriodLabel(record),
+    record.semester,
     record.source_reference,
     record.notes,
-  ].filter(Boolean).join(" ").toLocaleLowerCase("zh-Hant");
+  ];
+  if (record.academic_year !== null && record.academic_year !== undefined && record.academic_year !== "") {
+    const ay = String(record.academic_year);
+    parts.push(ay, `${ay}學年度`, `${ay}年`);
+    const semCode = record.semester === "上學期" ? "1"
+      : record.semester === "下學期" ? "2"
+        : record.semester === "暑期" ? "3" : null;
+    if (semCode) parts.push(`${ay}-${semCode}`);
+  }
+  if (record.metric_type && METRIC_SEARCH_ALIASES[record.metric_type]) {
+    parts.push(METRIC_SEARCH_ALIASES[record.metric_type]);
+  }
+  if (record.grade) parts.push(...expandGradeAliases(record.grade));
+  if (record.subject === "英文") parts.push("英語");
+  if (record.subject === "國文") parts.push("國語");
+  if (record.diagnostic_item === "詞彙") parts.push("字彙 單字");
+  if (record.diagnostic_item === "SRE閱讀平台") parts.push("SRE 閱讀");
+  if (record.project_name === "USR") parts.push("深耕偏鄉教育計畫");
+  if (record.project_name === "國教署") parts.push("偏鄉學力增能計畫");
+  return normalizeSearchText(parts.filter(Boolean).join(" "));
 }
 
 function dateDecision(record, startDate, endDate) {
@@ -366,10 +408,7 @@ function dateDecision(record, startDate, endDate) {
 }
 
 export function filterTeachingRecords(records, state = {}) {
-  const terms = cleanText(state.keyword)
-    ?.toLocaleLowerCase("zh-Hant")
-    .split(/\s+/)
-    .filter(Boolean) || [];
+  const terms = tokenizeSearchQuery(state.keyword);
   const filters = state.filters || {};
   const result = [];
   const partialRecords = [];
@@ -387,7 +426,7 @@ export function filterTeachingRecords(records, state = {}) {
 
     if (terms.length) {
       const haystack = searchableText(record);
-      if (!terms.every((term) => haystack.includes(term))) continue;
+      if (!matchesSearchTerms(haystack, terms)) continue;
     }
 
     const date = dateDecision(record, state.startDate || null, state.endDate || null);
@@ -401,6 +440,91 @@ export function filterTeachingRecords(records, state = {}) {
   }
 
   return {records: result, partialRecords};
+}
+
+export function computeTeachingFacetCounts(records, state = {}, fields = TEACHING_FILTER_FIELDS) {
+  const baseFilters = state.filters || {};
+  const result = {};
+
+  for (const field of fields) {
+    const otherFilters = {};
+    for (const [key, val] of Object.entries(baseFilters)) {
+      if (key !== field && val?.length) otherFilters[key] = val;
+    }
+    const {records: subset} = filterTeachingRecords(records, {
+      keyword: state.keyword,
+      startDate: state.startDate,
+      endDate: state.endDate,
+      filters: otherFilters,
+    });
+    const counts = new Map();
+    for (const record of subset) {
+      const val = record[field];
+      if (val !== null && val !== undefined && val !== "") {
+        const key = String(val);
+        counts.set(key, (counts.get(key) || 0) + 1);
+      }
+    }
+    result[field] = counts;
+  }
+
+  return result;
+}
+
+const COARSE_DETAIL_FIELDS = ["school_name", "county_city", "school_level", "grade"];
+
+export function findCoarseExcludedTeachingRecords(records, state = {}) {
+  const filters = state.filters || {};
+  const activeCoarseFields = COARSE_DETAIL_FIELDS.filter(field => filters[field]?.length);
+  if (!activeCoarseFields.length) return [];
+
+  const relaxedFilters = {};
+  for (const [key, val] of Object.entries(filters)) {
+    if (!activeCoarseFields.includes(key) && val?.length) relaxedFilters[key] = val;
+  }
+  const {records: candidates} = filterTeachingRecords(records, {
+    keyword: state.keyword,
+    startDate: state.startDate,
+    endDate: state.endDate,
+    filters: relaxedFilters,
+  });
+  return candidates.filter(record =>
+    activeCoarseFields.some(field => record[field] === null || record[field] === undefined || record[field] === ""),
+  );
+}
+
+export function diagnoseEmptyTeachingFilter(records, state = {}) {
+  const activeFilters = state.filters || {};
+  const hasKeyword = Boolean(tokenizeSearchQuery(state.keyword).length);
+  const hasDates = Boolean(state.startDate || state.endDate);
+  const activeFields = Object.entries(activeFilters).filter(([, v]) => v?.length);
+  const suggestions = [];
+
+  if (hasKeyword) {
+    const count = filterTeachingRecords(records, {...state, keyword: ""}).records.length;
+    if (count > 0) suggestions.push({kind: "keyword", label: "清除關鍵字", count});
+  }
+  if (hasDates) {
+    const count = filterTeachingRecords(records, {...state, startDate: null, endDate: null}).records.length;
+    if (count > 0) suggestions.push({kind: "dates", label: "清除日期區間", count});
+  }
+  for (const [field] of activeFields) {
+    const nextFilters = {...activeFilters};
+    delete nextFilters[field];
+    const count = filterTeachingRecords(records, {...state, filters: nextFilters}).records.length;
+    if (count > 0) {
+      suggestions.push({
+        kind: "field",
+        field,
+        label: `移除「${TEACHING_FILTER_LABELS[field] || field}」`,
+        count,
+      });
+    }
+  }
+  if (!suggestions.length && (hasKeyword || hasDates || activeFields.length)) {
+    suggestions.push({kind: "all", label: "清除全部條件", count: records.length});
+  }
+  return suggestions;
 }
 
 export function teachingMetricTotals(records) {

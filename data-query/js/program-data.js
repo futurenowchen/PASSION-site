@@ -1,5 +1,23 @@
 // PASSION Program Data Hub: aggregate-only reader for authenticated staff pages.
 // Never fetch or expose PROGRAM_ENROLLMENTS, IDs, or certificate numbers in the browser.
+import {matchesSearchTerms, normalizeSearchText, tokenizeSearchQuery} from "./search-utils.js";
+
+const DEPARTMENT_SEARCH_ALIASES = Object.freeze([
+  ["特殊教育", "特教"],
+  ["外國語文", "外文"],
+  ["英語", "英文"],
+  ["英文", "英語"],
+  ["國文", "國語"],
+  ["國語", "國文"],
+  ["應用華語", "應華"],
+  ["教育心理與輔導", "心輔"],
+  ["公民教育與活動領導", "公領"],
+  ["資訊工程", "資工"],
+  ["企業管理", "企管"],
+  ["幼兒與家庭", "幼家 幼教"],
+  ["幼兒教育", "幼教"],
+]);
+
 const headerIndex = (head = []) => new Map(head.map((name, i) => [String(name).trim(), i]));
 const cell = (row, headers, name) => String(row[headers.get(name)] ?? "").trim();
 const count = (text) => {
@@ -84,13 +102,21 @@ export function canonicalizeProgramSheets(raw = {}) {
   };
 }
 
+function programSearchableText(row) {
+  const parts = [row.school, row.college, row.department];
+  const dept = row.department || "";
+  for (const [needle, alias] of DEPARTMENT_SEARCH_ALIASES) {
+    if (dept.includes(needle)) parts.push(alias);
+  }
+  return normalizeSearchText(parts.join(" "));
+}
+
 export function filterProgramDepartments(data, {keyword = "", school = "", college = ""} = {}) {
-  const query = String(keyword).trim().toLocaleLowerCase("zh-Hant");
+  const terms = tokenizeSearchQuery(keyword);
   return data.filter(row =>
     (!school || row.school === school) &&
     (!college || row.college === college) &&
-    (!query || [row.school,row.college,row.department]
-      .join(" ").toLocaleLowerCase("zh-Hant").includes(query))
+    (!terms.length || matchesSearchTerms(programSearchableText(row), terms))
   );
 }
 

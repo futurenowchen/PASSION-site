@@ -5,9 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="description" content="PASSION 活動資料自由查詢系統">
   <title>PASSION 資料查詢</title>
-  <link rel="stylesheet" href="./styles.css?v=20261103-staff-search1">
+  <link rel="stylesheet" href="./styles.css?v=20261104-search-ux1">
   <script src="https://accounts.google.com/gsi/client" async defer></script>
-  <script src="./config.js?v=20261103-staff-search1"></script>
+  <script src="./config.js?v=20261104-search-ux1"></script>
 </head>
 <body>
   <header class="topbar">
@@ -37,8 +37,8 @@
       <div class="search-row">
         <label class="search-box">
           <span>自由搜尋</span>
-          <input id="keyword" type="search" placeholder="例如：胡翠君 研習／博幼 英文／富北國中">
-          <small class="muted">可搜尋原始資料有登錄的師大教授、研究員及顧問老師姓名；學生姓名不納入搜尋。</small>
+          <input id="keyword" type="search" placeholder="例如：胡翠君 研習、113 觀課 英語、博幼 遠距">
+          <small class="muted">空白或頓號／斜線皆可分隔多條件（AND），支援台／臺、觀課／觀議課、英語／英文、學年度與活動形式；可搜尋原始資料登錄的師大教授、研究員及顧問老師姓名（不含學生姓名）。</small>
         </label>
         <label>
           <span>起始日期</span>
@@ -70,7 +70,8 @@
         </aside>
 
         <section class="content">
-          <p id="activeFilters" class="active-filters"></p>
+          <div id="activeFilters" class="active-filters" aria-live="polite"></div>
+          <div id="emptyStateHint" class="empty-hint" hidden></div>
           <p id="interviewImportNote" class="muted" hidden></p>
 
           <div class="metric-grid">
@@ -118,8 +119,8 @@
                 <thead>
                   <tr>
                     <th>日期</th><th>學年度</th><th>計畫項目</th>
-                    <th>活動類別</th><th>科目／主題</th><th>服務地區</th><th>服務對象／學校</th>
-                    <th>活動名稱</th><th>教師人次</th><th>總參與人次</th>
+                    <th>活動類別</th><th>活動形式</th><th>科目／主題</th><th>服務地區</th><th>服務對象／學校</th>
+                    <th>舉辦地點</th><th>活動名稱</th><th>教師人次</th><th>總參與人次</th>
                   </tr>
                 </thead>
                 <tbody></tbody>
@@ -136,6 +137,6 @@
     </section>
   </main>
 
-  <script type="module" src="./js/app.js?v=20261103-staff-search1"></script>
+  <script type="module" src="./js/app.js?v=20261104-search-ux1"></script>
 </body>
 </html>
